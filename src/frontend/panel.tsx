@@ -22,6 +22,8 @@ import ForgeReconciler, {
 import { rovo } from "@forge/bridge";
 import { call } from "./call";
 import { AGENT, useRovo } from "./rovo";
+import { ROVO_WATCH_MS, rovoWatch } from "./rovoWatch";
+import { remembered, sessionStore } from "./sessionMemory";
 import type { AmendmentView, ClauseView, ConditionView, FiringView, PanelState } from "../app/view";
 import type { AnswerKind } from "../domain/clause";
 import type { Condition, ConditionType } from "../domain/condition";
@@ -125,14 +127,14 @@ function ProblemList({ problems }: { problems: Problems | undefined }) {
 }
 
 type Note = { appearance: "information" | "warning"; text: string };
-/** How long the panel watches for a draft Rovo saves, after opening the chat. */
-const ROVO_WATCH_MS = 5 * 60_000;
 const ROVO_POLL_MS = 4_000;
 
 function DraftEditor({ epicKey, initial, onSealed }: { epicKey: string; initial: readonly Condition[]; onSealed: (panel: PanelState) => void }) {
   const [draft, setDraft] = useState<readonly Condition[]>(initial);
   const rovoEnabled = useRovo();
-  const [watchFrom, setWatchFrom] = useState<number | undefined>(undefined);
+  const watch = rovoWatch(sessionStore(), epicKey);
+  // Opening the chat narrows the page and Jira mounts this panel again, so a watch begun before that carries on.
+  const [watchFrom, setWatchFrom] = useState<number | undefined>(() => watch.since(Date.now()));
   const [rovoNote, setRovoNote] = useState<Note | undefined>(undefined);
   const shown = useRef(JSON.stringify(initial));
   shown.current = JSON.stringify(draft);
@@ -160,10 +162,15 @@ function DraftEditor({ epicKey, initial, onSealed }: { epicKey: string; initial:
   }, [watchFrom]);
 
   const openRovo = async () => {
+    // Begun before the chat opens: by the time `rovo.open` returns, Jira may have replaced this panel.
+    const now = Date.now();
+    watch.start(now);
+    setWatchFrom(now);
     try {
       await rovo.open({ ...AGENT, prompt: `Help me write an exit clause for ${epicKey}.` });
-      setWatchFrom(Date.now());
     } catch {
+      watch.stop();
+      setWatchFrom(undefined);
       setRovoNote({ appearance: "warning", text: "Rovo did not open. Try again, or write the conditions here." });
     }
   };
@@ -322,11 +329,18 @@ const ANSWER_KINDS: readonly AnswerKind[] = ["continue", "change", "stop"];
 /** The Owner's answer, inline under the firing it answers: evidence stays in view while deciding. */
 function ReviewForm({ epicKey, firing, condition, onAnswered, onCancel }: { epicKey: string; firing: FiringView; condition: Condition; onAnswered: (panel: PanelState) => void; onCancel: () => void }) {
   const rovoEnabled = useRovo();
-  const [kind, setKind] = useState<AnswerKind | undefined>(undefined);
-  const [reason, setReason] = useState("");
-  const [values, setValues] = useState<ConditionInput>(() => toInput(condition));
+  // An answer in progress outlives the panel: opening or closing the brief's chat makes Jira mount it again.
+  const memory = remembered<{ kind: AnswerKind | undefined; reason: string; values: ConditionInput }>(sessionStore(), `exit-clause:answer:${epicKey}:${firing.id}`);
+  const [kind, setKind] = useState<AnswerKind | undefined>(() => memory.get()?.kind);
+  const [reason, setReason] = useState(() => memory.get()?.reason ?? "");
+  const [values, setValues] = useState<ConditionInput>(() => memory.get()?.values ?? toInput(condition));
   const [problems, setProblems] = useState<Problems | undefined>(undefined);
   const [sending, setSending] = useState(false);
+  useEffect(() => memory.set({ kind, reason, values }), [kind, reason, values]);
+  const cancel = () => {
+    memory.clear();
+    onCancel();
+  };
 
   const submit = async () => {
     if (kind === undefined) {
@@ -339,8 +353,10 @@ function ReviewForm({ epicKey, firing, condition, onAnswered, onCancel }: { epic
     setSending(true);
     try {
       const result = await call<ActionResponse>("answer", { firingId: firing.id, kind, reason, ...(sendLevel ? { lookAgainAt: values } : {}) });
-      if (result.ok) onAnswered(result.panel);
-      else setProblems({ title: "Not answered yet", items: result.problems });
+      if (result.ok) {
+        memory.clear();
+        onAnswered(result.panel);
+      } else setProblems({ title: "Not answered yet", items: result.problems });
     } catch {
       setProblems({ title: "Not answered yet", items: ["The answer was not recorded. Check your connection and try again."] });
     } finally {
@@ -377,14 +393,14 @@ function ReviewForm({ epicKey, firing, condition, onAnswered, onCancel }: { epic
       )}
       <Box>
         <Label labelFor="reason">Reason, posted on the epic</Label>
-        <TextArea id="reason" defaultValue="" onChange={(e) => setReason(String(e.target.value ?? ""))} />
+        <TextArea id="reason" defaultValue={reason} onChange={(e) => setReason(String(e.target.value ?? ""))} />
       </Box>
       <ProblemList problems={problems} />
       <Inline space="space.100">
         <LoadingButton appearance="primary" isLoading={sending} onClick={submit}>
           Record answer
         </LoadingButton>
-        <Button appearance="subtle" isDisabled={sending} onClick={onCancel}>
+        <Button appearance="subtle" isDisabled={sending} onClick={cancel}>
           Cancel
         </Button>
       </Inline>
@@ -512,9 +528,19 @@ function AnswerList({ firings }: { firings: readonly FiringView[] }) {
 }
 
 function SealedView({ epicKey, clause, checking, onCheck, onChange }: { epicKey: string; clause: ClauseView; checking: boolean; onCheck: () => void; onChange: (panel: PanelState) => void }) {
-  const [reviewing, setReviewing] = useState<string | undefined>(undefined);
-  const [amending, setAmending] = useState(false);
   const waiting = clause.firings.filter((f) => f.answer === null);
+  // Which firing the Owner is answering outlives the panel, as the answer itself does (see ReviewForm).
+  const reviewMemory = remembered<string>(sessionStore(), `exit-clause:reviewing:${epicKey}`);
+  const [reviewing, setReviewingNow] = useState<string | undefined>(() => {
+    const id = reviewMemory.get();
+    return waiting.some((f) => f.id === id) ? id : undefined;
+  });
+  const setReviewing = (firingId: string | undefined) => {
+    if (firingId === undefined) reviewMemory.clear();
+    else reviewMemory.set(firingId);
+    setReviewingNow(firingId);
+  };
+  const [amending, setAmending] = useState(false);
   const stopped = clause.status === "stopped";
   return (
     <Stack space="space.200">
